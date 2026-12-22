@@ -1,0 +1,517 @@
+import re
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+# ==========================================================
+# MOTOR MUSICAL (Transposição compatível com o App Celular)
+# ==========================================================
+SHARP_SCALE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+FLAT_SCALE  = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+FLAT_MAP    = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#"}
+
+HIGHLIGHT_COLORS = {
+    "YELLOW": ("#FEF08A", "#0F2537", "Amarelo"),
+    "BLUE":   ("#BFDBFE", "#0F2537", "Azul"),
+    "GREEN":  ("#BBF7D0", "#0F2537", "Verde"),
+    "RED":    ("#FECACA", "#7F1D1D", "Vermelho"),
+}
+
+EXAMPLE_SONG = """B7 E
+A2 E F#
+B7 C#m7 B2 F# B2
+Cristãos, vinde todos Com alegres cantos Oh! Vinde, oh! Vinde até Belém
+E7 B2
+Vede nasci do vosso Rei eterno
+E %
+"BLUE"**REFRÃO**"BLUE"
+Oh! Vinde e adoremos Oh! Vinde e adoremos
+A2 B7 E B7 E B7 E B7 E
+Oh! Vinde e adoremos o sa Ivador
+
+> Nota: Entrar suave no violão na primeira estrofe."""
+
+
+def note_to_semitone(note: str) -> int:
+    norm = FLAT_MAP.get(note, note)
+    return SHARP_SCALE.index(norm) if norm in SHARP_SCALE else -1
+
+
+def transpose_chord(chord: str, semitones: int, use_flat: bool = False) -> str:
+    # Mantém % e outros símbolos especiais intactos
+    if semitones == 0 or chord.strip() == "%":
+        return chord
+    scale = FLAT_SCALE if use_flat else SHARP_SCALE
+
+    def repl(match):
+        note = match.group(0)
+        idx = note_to_semitone(note)
+        if idx == -1:
+            return note
+        return scale[(idx + semitones + 120) % 12]
+
+    return re.sub(r"[A-G][#b]?", repl, chord)
+
+
+def transpose_chordpro_text(text: str, semitones: int, use_flat: bool = False) -> str:
+    if semitones == 0:
+        return text
+    return re.sub(
+        r"\[([^\]]+)\]",
+        lambda m: f"[{transpose_chord(m.group(1), semitones, use_flat)}]",
+        text,
+    )
+
+
+def is_chord_line(line: str) -> bool:
+    trimmed = line.strip()
+    if not trimmed:
+        return False
+    tokens = trimmed.split()
+    chord_re = re.compile(
+        r"^([A-G][#b]?(m|maj|min|dim|aug|sus|add|M|\+)?[0-9]*([+#\-][0-9]*)*(\([^)]+\))?(\/[A-G][#b]?)?|%)$"
+    )
+    count = sum(1 for tok in tokens if chord_re.match(tok.strip("()|.,")))
+    return count > 0 and (count / len(tokens)) >= 0.65
+
+
+def convert_above_to_chordpro(raw_text: str) -> str:
+    lines = raw_text.replace("\r\n", "\n").split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        curr = lines[i]
+        if is_chord_line(curr):
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            matches = [(m.group(0), m.start()) for m in re.finditer(r"\S+", curr)]
+            if nxt.strip() and not is_chord_line(nxt):
+                max_pos = max(len(nxt), max(pos for _, pos in matches))
+                merged = nxt.ljust(max_pos, " ")
+                for chord, pos in reversed(matches):
+                    merged = merged[:pos] + f"[{chord}]" + merged[pos:]
+                out.append(merged.rstrip())
+                i += 2
+            else:
+                out.append(" ".join(f"[{chord}]" for chord, _ in matches))
+                i += 1
+        else:
+            out.append(curr)
+            i += 1
+    return "\n".join(out)
+
+
+# ==========================================================
+# PARSER DE FORMATAÇÃO (**negrito** e "COLOR"texto"COLOR")
+# ==========================================================
+STYLE_PATTERN = re.compile(
+    r'("(YELLOW|BLUE|GREEN|RED)"(.*?)"\2")|(\*\*(.*?)\*\*)'
+)
+
+
+def parse_styled_segments(text: str):
+    """Divide uma string em tuplas (texto, bold, highlight_color_name)."""
+    segments = []
+    pos = 0
+    for m in STYLE_PATTERN.finditer(text):
+        if m.start() > pos:
+            segments.append((text[pos:m.start()], False, None))
+        if m.group(1):  # "COLOR"..."COLOR"
+            color = m.group(2)
+            inner = m.group(3)
+            if "**" in inner:
+                for sub_txt, sub_bold, _ in parse_styled_segments(inner):
+                    segments.append((sub_txt, sub_bold, color))
+            else:
+                segments.append((inner, False, color))
+        elif m.group(4):  # **...**
+            segments.append((m.group(5), True, None))
+        pos = m.end()
+    if pos < len(text):
+        segments.append((text[pos:], False, None))
+    return segments
+
+
+def visible_text_len(text: str) -> int:
+    """Retorna o tamanho real visível de um trecho, ignorando ** e "COLOR"."""
+    return sum(len(seg_txt) for seg_txt, _, _ in parse_styled_segments(text))
+
+
+# ==========================================================
+# INTERFACE DESKTOP (TKINTER)
+# ==========================================================
+class CifrasDesktopEditor:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Cifras Católicas — Editor Rápido Desktop")
+        self.root.geometry("1220x740")
+        self.root.minsize(900, 560)
+        self.root.configure(bg="#0F172A")
+
+        self.semitones = 0
+        self.use_flat = tk.BooleanVar(value=False)
+        self.font_size = tk.IntVar(value=13)
+        self.status_var = tk.StringVar(value="Pronto para editar")
+
+        self._build_styles()
+        self._build_ui()
+        self._load_example()
+
+    def _build_styles(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TFrame", background="#0F172A")
+        style.configure("Toolbar.TFrame", background="#131C26")
+        style.configure("TLabel", background="#131C26", foreground="#F1F5F9", font=("Segoe UI", 9))
+
+    def _build_ui(self):
+        # Barra Superior
+        topbar = tk.Frame(self.root, bg="#131C26", height=54, padx=14, pady=8)
+        topbar.pack(fill=tk.X, side=tk.TOP)
+
+        tk.Label(
+            topbar,
+            text="Cifras Católicas — Editor Desktop",
+            bg="#131C26",
+            fg="#E0B84C",
+            font=("Segoe UI", 12, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 18))
+
+        # Controles de Tom
+        tk.Label(topbar, text="Tom:", bg="#131C26", fg="#94A3B8", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        tk.Button(
+            topbar, text="-½", width=3, bg="#1E293B", fg="#F8FAFC", relief="flat",
+            font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda: self._shift_key(-1)
+        ).pack(side=tk.LEFT, padx=3)
+
+        self.key_label = tk.Label(
+            topbar, text="0 st", width=6, bg="#0B1118", fg="#E0B84C",
+            font=("Segoe UI", 9, "bold"), relief="solid", bd=1
+        )
+        self.key_label.pack(side=tk.LEFT, padx=2, ipady=2)
+
+        tk.Button(
+            topbar, text="+½", width=3, bg="#1E293B", fg="#F8FAFC", relief="flat",
+            font=("Segoe UI", 9, "bold"), cursor="hand2", command=lambda: self._shift_key(1)
+        ).pack(side=tk.LEFT, padx=3)
+
+        tk.Button(
+            topbar, text="Original", bg="#1E293B", fg="#94A3B8", relief="flat",
+            font=("Segoe UI", 8), cursor="hand2", command=self._reset_key
+        ).pack(side=tk.LEFT, padx=(2, 10))
+
+        tk.Checkbutton(
+            topbar, text="Bemóis (b)", variable=self.use_flat, command=self._update_preview,
+            bg="#131C26", fg="#CBD5E1", selectcolor="#0B1118", activebackground="#131C26",
+            activeforeground="#F8FAFC", font=("Segoe UI", 9)
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        # Tamanho da fonte na prévia
+        tk.Label(topbar, text="Fonte:", bg="#131C26", fg="#94A3B8", font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        tk.Button(
+            topbar, text="A-", bg="#1E293B", fg="#F8FAFC", relief="flat", width=3,
+            cursor="hand2", command=lambda: self._change_font(-1)
+        ).pack(side=tk.LEFT, padx=2)
+        tk.Button(
+            topbar, text="A+", bg="#1E293B", fg="#F8FAFC", relief="flat", width=3,
+            cursor="hand2", command=lambda: self._change_font(1)
+        ).pack(side=tk.LEFT, padx=(2, 12))
+
+        # Botão Principal: Copiar p/ App Celular
+        tk.Button(
+            topbar,
+            text="Copiar para Nova Cifra (App)",
+            bg="#E0B84C",
+            fg="#0B1118",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            command=self._copy_for_mobile,
+        ).pack(side=tk.RIGHT)
+
+        # Barra de Ferramentas de Formatação (Editor)
+        fmtbar = tk.Frame(self.root, bg="#1E293B", padx=14, pady=6)
+        fmtbar.pack(fill=tk.X, side=tk.TOP)
+
+        tk.Button(
+            fmtbar, text="Converter acordes acima → [G]", bg="#0F2537", fg="#E0B84C",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=3, cursor="hand2",
+            command=self._convert_editor_text
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Button(
+            fmtbar, text="Negrito **texto**", bg="#334155", fg="#FFFFFF",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=8, pady=3, cursor="hand2",
+            command=self._wrap_bold
+        ).pack(side=tk.LEFT, padx=2)
+
+        for cname, (bg_hex, fg_hex, label) in HIGHLIGHT_COLORS.items():
+            tk.Button(
+                fmtbar,
+                text=f"Grifar {label}",
+                bg=bg_hex,
+                fg=fg_hex,
+                relief="flat",
+                font=("Segoe UI", 8, "bold"),
+                padx=7,
+                pady=3,
+                cursor="hand2",
+                command=lambda c=cname: self._wrap_highlight(c),
+            ).pack(side=tk.LEFT, padx=2)
+
+        tk.Button(
+            fmtbar, text="Anotação (> )", bg="#334155", fg="#CBD5E1",
+            relief="flat", font=("Segoe UI", 9), padx=8, pady=3, cursor="hand2",
+            command=self._insert_note
+        ).pack(side=tk.LEFT, padx=(8, 2))
+
+        tk.Button(
+            fmtbar, text="Limpar tudo", bg="#334155", fg="#FCA5A5",
+            relief="flat", font=("Segoe UI", 8), padx=8, pady=3, cursor="hand2",
+            command=self._clear_editor
+        ).pack(side=tk.RIGHT, padx=2)
+
+        tk.Button(
+            fmtbar, text="Carregar exemplo", bg="#334155", fg="#CBD5E1",
+            relief="flat", font=("Segoe UI", 8), padx=8, pady=3, cursor="hand2",
+            command=self._load_example
+        ).pack(side=tk.RIGHT, padx=2)
+
+        # Painel Dividido: Esquerda (Editar) | Direita (Visualização)
+        paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, bg="#263342", sashwidth=5, sashrelief="flat")
+        paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+        # Lado Esquerdo: Editor
+        left_frame = tk.Frame(paned, bg="#131C26")
+        tk.Label(
+            left_frame,
+            text='EDITOR (Cole a cifra, use [B7] acordes, **negrito**, "BLUE"grifo"BLUE" e > anotações)',
+            bg="#131C26", fg="#94A3B8", font=("Segoe UI", 8, "bold"), anchor="w", padx=10, pady=6
+        ).pack(fill=tk.X)
+
+        left_scroll = tk.Scrollbar(left_frame)
+        left_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.editor = tk.Text(
+            left_frame,
+            wrap=tk.NONE,
+            undo=True,
+            bg="#0B1118",
+            fg="#F1F5F9",
+            insertbackground="#E0B84C",
+            selectbackground="#1E3F5A",
+            font=("Consolas", 11),
+            padx=12,
+            pady=10,
+            bd=0,
+            yscrollcommand=left_scroll.set,
+        )
+        self.editor.pack(fill=tk.BOTH, expand=True)
+        left_scroll.config(command=self.editor.yview)
+        self.editor.bind("<KeyRelease>", lambda e: self._update_preview())
+
+        paned.add(left_frame, stretch="always")
+
+        # Lado Direito: Visualização
+        right_frame = tk.Frame(paned, bg="#131C26")
+        tk.Label(
+            right_frame,
+            text="VISUALIZAÇÃO EM TEMPO REAL (Somente leitura — já com o tom aplicado)",
+            bg="#131C26", fg="#E0B84C", font=("Segoe UI", 8, "bold"), anchor="w", padx=10, pady=6
+        ).pack(fill=tk.X)
+
+        right_scroll = tk.Scrollbar(right_frame)
+        right_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.preview = tk.Text(
+            right_frame,
+            wrap=tk.NONE,
+            bg="#0B1118",
+            fg="#F8FAFC",
+            font=("Consolas", self.font_size.get()),
+            padx=14,
+            pady=10,
+            bd=0,
+            state=tk.DISABLED,
+            yscrollcommand=right_scroll.set,
+        )
+        self.preview.pack(fill=tk.BOTH, expand=True)
+        right_scroll.config(command=self.preview.yview)
+
+        self._configure_preview_tags()
+        paned.add(right_frame, stretch="always")
+
+        # Barra de status
+        statusbar = tk.Label(
+            self.root,
+            textvariable=self.status_var,
+            bg="#131C26",
+            fg="#94A3B8",
+            font=("Segoe UI", 8),
+            anchor="w",
+            padx=12,
+            pady=4,
+        )
+        statusbar.pack(fill=tk.X, side=tk.BOTTOM)
+
+    def _configure_preview_tags(self):
+        sz = self.font_size.get()
+        # MESMO tamanho de fonte (sz) e MESMO peso regular para acordes e letras
+        # garante largura exata de caractere em fonte monoespaçada (Consolas).
+        self.preview.tag_configure("chord", foreground="#E0B84C", font=("Consolas", sz, "normal"))
+        self.preview.tag_configure("lyric", foreground="#F8FAFC", font=("Consolas", sz, "normal"))
+        self.preview.tag_configure("lyric_bold", foreground="#F8FAFC", font=("Consolas", sz, "bold"))
+        self.preview.tag_configure("note", foreground="#94A3B8", font=("Segoe UI", max(9, sz - 1), "italic"))
+
+        for cname, (bg_hex, fg_hex, _) in HIGHLIGHT_COLORS.items():
+            self.preview.tag_configure(f"hl_{cname}", background=bg_hex, foreground=fg_hex, font=("Consolas", sz, "normal"))
+            self.preview.tag_configure(f"hl_{cname}_bold", background=bg_hex, foreground=fg_hex, font=("Consolas", sz, "bold"))
+
+    def _shift_key(self, delta: int):
+        self.semitones += delta
+        if self.semitones > 11:
+            self.semitones -= 12
+        elif self.semitones < -11:
+            self.semitones += 12
+        sign = "+" if self.semitones > 0 else ""
+        self.key_label.config(text=f"{sign}{self.semitones} st")
+        self._update_preview()
+
+    def _reset_key(self):
+        self.semitones = 0
+        self.key_label.config(text="0 st")
+        self._update_preview()
+
+    def _change_font(self, delta: int):
+        new_sz = max(9, min(26, self.font_size.get() + delta))
+        self.font_size.set(new_sz)
+        self._configure_preview_tags()
+        self._update_preview()
+
+    def _wrap_selection(self, prefix: str, suffix: str):
+        try:
+            start = self.editor.index(tk.SEL_FIRST)
+            end = self.editor.index(tk.SEL_LAST)
+            selected = self.editor.get(start, end)
+            self.editor.delete(start, end)
+            self.editor.insert(start, f"{prefix}{selected}{suffix}")
+        except tk.TclError:
+            self.editor.insert(tk.INSERT, f"{prefix}texto{suffix}")
+        self._update_preview()
+
+    def _wrap_bold(self):
+        self._wrap_selection("**", "**")
+
+    def _wrap_highlight(self, color_name: str):
+        tag = f'"{color_name}"'
+        self._wrap_selection(tag, tag)
+
+    def _insert_note(self):
+        self.editor.insert(tk.INSERT, "\n> ")
+        self._update_preview()
+
+    def _convert_editor_text(self):
+        raw = self.editor.get("1.0", tk.END).rstrip("\n")
+        if not raw.strip():
+            return
+        converted = convert_above_to_chordpro(raw)
+        self.editor.delete("1.0", tk.END)
+        self.editor.insert("1.0", converted)
+        self._update_preview()
+        self.status_var.set("Acordes da linha de cima convertidos para [Acorde] mantendo [%].")
+
+    def _clear_editor(self):
+        self.editor.delete("1.0", tk.END)
+        self._reset_key()
+        self.status_var.set("Editor limpo.")
+
+    def _load_example(self):
+        self.editor.delete("1.0", tk.END)
+        self.editor.insert("1.0", EXAMPLE_SONG)
+        self._reset_key()
+        self._update_preview()
+        self.status_var.set('Exemplo carregado! Clique em "Converter acordes acima → [G]" para testar.')
+
+    def _copy_for_mobile(self):
+        raw = self.editor.get("1.0", tk.END).rstrip("\n")
+        if not raw.strip():
+            messagebox.showinfo("Aviso", "O editor está vazio.")
+            return
+        transposed = transpose_chordpro_text(raw, self.semitones, self.use_flat.get())
+        self.root.clipboard_clear()
+        self.root.clipboard_append(transposed)
+        self.root.update()
+        self.status_var.set("Copiado no formato do App Celular (pronto para colar em Nova Cifra)!")
+
+    def _update_preview(self):
+        raw = self.editor.get("1.0", tk.END).rstrip("\n")
+        transposed = transpose_chordpro_text(raw, self.semitones, self.use_flat.get())
+
+        self.preview.config(state=tk.NORMAL)
+        self.preview.delete("1.0", tk.END)
+
+        for line in transposed.split("\n"):
+            if not line.strip():
+                self.preview.insert(tk.END, "\n")
+                continue
+
+            # Linha de anotação
+            if line.lstrip().startswith(">"):
+                self.preview.insert(tk.END, line + "\n", "note")
+                continue
+
+            # Extrai acordes [Acorde]
+            chord_matches = list(re.finditer(r"\[([^\]]+)\]", line))
+            if not chord_matches:
+                for seg_txt, is_bold, hl_color in parse_styled_segments(line):
+                    self.preview.insert(tk.END, seg_txt, self._pick_tag(is_bold, hl_color))
+                self.preview.insert(tk.END, "\n")
+                continue
+
+            # Constrói linha de acordes e linha de letra usando apenas colunas VISÍVEIS
+            chord_line = ""
+            lyric_line = ""
+            visible_lyric_col = 0
+            last_idx = 0
+
+            for m in chord_matches:
+                before = line[last_idx:m.start()]
+                if before:
+                    lyric_line += before
+                    visible_lyric_col += visible_text_len(before)
+
+                chord = m.group(1)
+
+                # Alinha o acorde exatamente na coluna visível onde a sílaba começa
+                if len(chord_line) < visible_lyric_col:
+                    chord_line += " " * (visible_lyric_col - len(chord_line))
+                elif len(chord_line) > visible_lyric_col:
+                    # Se o acorde anterior era maior que a sílaba, empurra a letra com espaços
+                    extra = len(chord_line) - visible_lyric_col
+                    lyric_line += " " * extra
+                    visible_lyric_col += extra
+
+                chord_line += chord + " "
+                last_idx = m.end()
+
+            tail = line[last_idx:]
+            if tail:
+                lyric_line += tail
+
+            self.preview.insert(tk.END, chord_line.rstrip() + "\n", "chord")
+            for seg_txt, is_bold, hl_color in parse_styled_segments(lyric_line):
+                self.preview.insert(tk.END, seg_txt, self._pick_tag(is_bold, hl_color))
+            self.preview.insert(tk.END, "\n")
+
+        self.preview.config(state=tk.DISABLED)
+
+    def _pick_tag(self, is_bold: bool, hl_color):
+        if hl_color:
+            return f"hl_{hl_color}_bold" if is_bold else f"hl_{hl_color}"
+        return "lyric_bold" if is_bold else "lyric"
+
+
+if __name__ == "__main__":
+    app_root = tk.Tk()
+    CifrasDesktopEditor(app_root)
+    app_root.mainloop()
